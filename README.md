@@ -10,11 +10,15 @@ Este README tem duas partes. A primeira descreve como executar, testar e usar a 
 
 ### Com Docker
 
-Conforme o enunciado, um único comando sobe a API e o banco:
+Pré-requisitos: Git e Docker com Docker Compose.
 
 ```bash
+git clone https://github.com/devhenriquemendonca/order-service-dotnet.git
+cd order-service-dotnet
 docker compose up --build
 ```
+
+Conforme o enunciado, o `docker compose up` sobe a API e o banco em um único comando.
 
 Na inicialização, a API aplica as migrations automaticamente, incluindo um catálogo de produtos de exemplo. Endereços disponíveis:
 
