@@ -9,7 +9,8 @@ internal sealed class DesignTimeDbContextFactory : IDesignTimeDbContextFactory<O
     public OrderDbContext CreateDbContext(string[] args)
     {
         var options = new DbContextOptionsBuilder<OrderDbContext>()
-            .UseNpgsql("Host=localhost;Database=orders;Username=postgres;Password=postgres")
+            .UseNpgsql(Environment.GetEnvironmentVariable("ConnectionStrings__Orders")
+                ?? "Host=localhost;Port=5432;Database=orders;Username=orders_app;Password=pg7Rk2Qv9xLm4Tn8")
             .Options;
 
         return new OrderDbContext(options);

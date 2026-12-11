@@ -32,6 +32,10 @@ if (app.Configuration.GetValue("Database:ApplyMigrationsOnStartup", true))
 
 app.UseExceptionHandler();
 app.UseStatusCodePages();
+
+// Two UIs over the same OpenAPI document: Scalar at /scalar, Swagger UI at /swagger.
+app.UseSwaggerUI(options => options.SwaggerEndpoint("/openapi/v1.json", "Order Service v1"));
+
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -42,6 +46,7 @@ app.MapGet("/", () => Results.Redirect("/scalar")).ExcludeFromDescription().Allo
 
 app.MapAuthEndpoints();
 app.MapOrderEndpoints();
+app.MapProductEndpoints();
 
 await app.RunAsync();
 

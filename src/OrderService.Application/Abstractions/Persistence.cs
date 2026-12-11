@@ -1,5 +1,6 @@
 using OrderService.Application.Common;
 using OrderService.Application.Orders;
+using OrderService.Application.Products;
 using OrderService.Domain.Orders;
 using OrderService.Domain.Products;
 
@@ -34,4 +35,10 @@ public interface IOrderQueries
     Task<OrderDto?> GetByIdAsync(Guid id, CancellationToken cancellationToken);
 
     Task<PagedResult<OrderSummaryDto>> ListAsync(ListOrdersQuery query, CancellationToken cancellationToken);
+}
+
+/// <summary>Read side of the product catalog.</summary>
+public interface IProductQueries
+{
+    Task<PagedResult<ProductDto>> ListAsync(ListProductsQuery query, CancellationToken cancellationToken);
 }

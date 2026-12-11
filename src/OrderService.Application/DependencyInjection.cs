@@ -2,6 +2,7 @@ using FluentValidation;
 using Microsoft.Extensions.DependencyInjection;
 using OrderService.Application.Auth;
 using OrderService.Application.Orders;
+using OrderService.Application.Products;
 
 namespace OrderService.Application;
 
@@ -19,6 +20,7 @@ public static class DependencyInjection
         services.AddScoped<CancelOrderHandler>();
         services.AddScoped<GetOrderHandler>();
         services.AddScoped<ListOrdersHandler>();
+        services.AddScoped<ListProductsHandler>();
 
         return services;
     }

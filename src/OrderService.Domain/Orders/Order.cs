@@ -54,7 +54,7 @@ public sealed class Order : Entity<Guid>
             CustomerId = customerId,
             Currency = currency,
             Status = OrderStatus.Placed,
-            CreatedAt = now,
+            CreatedAt = ToMicroseconds(now),
         };
 
         foreach (var group in lines.GroupBy(l => l.Product.Id))
@@ -122,7 +122,7 @@ public sealed class Order : Entity<Guid>
         }
 
         Status = OrderStatus.Confirmed;
-        ConfirmedAt = now;
+        ConfirmedAt = ToMicroseconds(now);
         return true;
     }
 
@@ -155,7 +155,7 @@ public sealed class Order : Entity<Guid>
         }
 
         Status = OrderStatus.Canceled;
-        CanceledAt = now;
+        CanceledAt = ToMicroseconds(now);
         return true;
     }
 
@@ -163,6 +163,13 @@ public sealed class Order : Entity<Guid>
     public bool RequiresStockToCancel => Status == OrderStatus.Confirmed;
 
     public IReadOnlyCollection<Guid> ProductIds => _items.Select(i => i.ProductId).ToArray();
+
+    /// <summary>
+    /// Timestamps are kept at microsecond precision (what PostgreSQL stores), so an order
+    /// returned right after a change has the same timestamps as the one read back later.
+    /// </summary>
+    private static DateTimeOffset ToMicroseconds(DateTimeOffset value) =>
+        value.AddTicks(-(value.Ticks % TimeSpan.TicksPerMicrosecond));
 
     private static Product GetProduct(IReadOnlyDictionary<Guid, Product> products, Guid productId) =>
         products.TryGetValue(productId, out var product)

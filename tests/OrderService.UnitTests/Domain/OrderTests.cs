@@ -30,6 +30,20 @@ public class OrderTests
     }
 
     [Fact]
+    public void Timestamps_are_truncated_to_microseconds_as_stored_by_the_database()
+    {
+        var keyboard = Product(stock: 10);
+        var preciseNow = Now.AddTicks(1_234_567); // 123.4567 ms
+
+        var order = Order.Place(Customer, Brl, [(keyboard, 1)], preciseNow);
+        order.Confirm(ById(keyboard), preciseNow);
+
+        var expected = Now.AddTicks(1_234_560);
+        Assert.Equal(expected, order.CreatedAt);
+        Assert.Equal(expected, order.ConfirmedAt);
+    }
+
+    [Fact]
     public void Place_snapshots_the_unit_price_of_each_product()
     {
         var product = Product(price: 50m);

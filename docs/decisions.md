@@ -1,92 +1,98 @@
 # Decisões técnicas
 
-## 1. Arquitetura
+Este documento reúne as decisões técnicas do projeto: a solução adotada, as alternativas consideradas e os trade-offs de cada escolha. As seções seguem os critérios da seção "O que avaliamos" do enunciado.
 
-- **Clean Architecture em 4 projetos** (`Domain`, `Application`, `Infrastructure`, `Api`) com dependências apontando para dentro. O domínio não conhece EF Core nem ASP.NET.
-- **Casos de uso como classes pequenas** (`PlaceOrderHandler`, `ConfirmOrderHandler`…), uma responsabilidade cada, injetadas diretamente nos endpoints. Não usei MediatR: para seis operações, um mediador adicionaria indireção sem ganho real.
-- **CQRS leve**: comandos passam pelo agregado (`IOrderRepository` + `IUnitOfWork`); leituras usam `IOrderQueries`, com `AsNoTracking` e projeção direta para DTO.
-- **Minimal API** com `MapGroup`, `TypedResults` e metadados OpenAPI.
-- **Validação em duas camadas**: FluentValidation valida o *formato* da entrada (400); o domínio protege as *invariantes* (422/409), independentemente de quem o chama.
+## Arquitetura e separação de responsabilidades
 
-## 2. Domínio
+O código está dividido em quatro projetos (Domain, Application, Infrastructure e Api), com as dependências apontando para dentro. O objetivo principal é manter as regras de negócio independentes de banco e de HTTP. Assim, o agregado `Order` pode ser testado apenas com instâncias em memória.
 
-- `Order` é o **aggregate root**; `OrderItem` só existe dentro dele (owned entity). Toda mudança de estado passa por `Order.Place`, `Confirm` e `Cancel`.
-- `Currency` é um **value object** (código ISO-4217 normalizado). Preços ficam em `decimal`, sempre na moeda do pedido. Um produto em outra moeda é rejeitado, em vez de convertido implicitamente.
-- **Snapshot de preço**: o item guarda o `UnitPrice` do momento da criação; mudanças de catálogo não alteram pedidos existentes.
-- Itens repetidos são **consolidados**. A validação de estoque considera a quantidade somada, e por isso `(order_id, product_id)` é a chave da tabela de itens.
-- Erros de negócio são `DomainException` com **código estável** (`stock.insufficient`, `order.invalid_status_transition`…), devolvido no Problem Details.
-- IDs de pedido são **UUID v7** (`Guid.CreateVersion7`), ordenáveis no tempo, o que evita fragmentação do índice primário.
+Cada caso de uso é implementado como um *handler* dedicado, injetado diretamente no endpoint. Avaliei o uso de MediatR, mas, com seis operações, ele adicionaria uma camada de indireção sem ganho real de desacoplamento e tornaria mais difícil rastrear o fluxo de uma requisição.
 
-## 3. Modelo de estoque
+Leitura e escrita seguem caminhos distintos, em um CQRS leve. Comandos passam pelo agregado (`IOrderRepository` + `IUnitOfWork`), onde estão as invariantes. Consultas usam `IOrderQueries` e projetam diretamente para o DTO, já que não há regra de negócio a proteger. Não há bancos separados: a intenção é apenas não materializar o agregado quando o objetivo é exibir dados.
 
-O enunciado deixa o modelo em aberto. Escolhi:
+Optei por Minimal API em vez de controllers pelo tamanho do projeto. Com `MapGroup` e `TypedResults`, os endpoints ficam organizados e o documento OpenAPI reflete os tipos de retorno corretos.
+
+## Domínio
+
+- **`Order` é o aggregate root.** `OrderItem` só existe dentro dele, e toda mudança de estado passa por `Place`, `Confirm` e `Cancel`. Não há caminho para alterar o status sem passar pelas invariantes.
+- **`Currency` é um value object.** Normaliza o código ISO 4217 (`brl` → `BRL`) e rejeita códigos inválidos. Valores monetários são `decimal`, sempre na moeda do pedido. Produtos em outra moeda são rejeitados: uma conversão exigiria uma fonte de cotação fora do escopo, e uma conversão implícita seria mais arriscada do que um erro explícito.
+- **Snapshot de preço.** O `OrderItem` registra o `UnitPrice` no momento da criação. Alterações de preço no catálogo não afetam pedidos existentes.
+- **Consolidação de itens repetidos.** O mesmo produto informado mais de uma vez tem as quantidades somadas. Além de simplificar o modelo, isso impede que a validação de estoque seja contornada com a divisão do item em várias linhas. No banco, a chave da tabela de itens é `(order_id, product_id)`.
+- **Erros de negócio com código estável** (`stock.insufficient`, `order.invalid_status_transition`…), retornados no Problem Details. A mensagem pode mudar, mas o código é um contrato da API.
+- **IDs de pedido em UUID v7.** Por serem ordenáveis no tempo, as inserções acontecem no fim do índice primário, evitando a fragmentação causada por GUIDs aleatórios.
+- **Timestamps com precisão de microssegundos.** Identifiquei esse ponto pelos testes de integração. O .NET trabalha com precisão de 100 ns e o `timestamptz` do Postgres com 1 µs. Com isso, a resposta de uma confirmação (valor em memória) e uma consulta posterior (valor persistido) exibiam `confirmedAt` ligeiramente diferentes. A correção foi feita no agregado, que trunca os timestamps para microssegundos no momento da atribuição, mantendo o valor retornado consistente com o persistido.
+
+## Modelo de estoque
+
+O enunciado deixa o modelo de estoque em aberto. A modelagem adotada:
 
 | Momento | Efeito no estoque |
 | --- | --- |
-| Criar (`Placed`) | Apenas **valida** que há estoque disponível; não reserva |
-| Confirmar | **Baixa** o estoque (tudo ou nada); falha com 409 se não houver mais |
-| Cancelar `Placed` | Nada a devolver |
-| Cancelar `Confirmed` | **Devolve** o estoque |
+| Criação (`Placed`) | Apenas valida a disponibilidade, sem reserva |
+| Confirmação | Baixa o estoque de todos os itens de forma atômica |
+| Cancelamento de pedido `Placed` | Nenhum, pois não houve baixa |
+| Cancelamento de pedido `Confirmed` | Devolve o estoque |
 
-Motivo: o enunciado diz que a *confirmação* reserva/baixa estoque. Reservar já na criação exigiria expirar reservas de pedidos abandonados (job, TTL), fora do escopo. A desvantagem é que um pedido `Placed` pode não conseguir ser confirmado se o estoque acabar antes, o que é tratado com 409 explícito.
+A justificativa é que o enunciado atribui à *confirmação* a reserva ou baixa do estoque. Reservar na criação exigiria um mecanismo de expiração para pedidos abandonados (job ou TTL), fora do escopo.
 
-Um modelo com reserva (`Reserved` vs. `OnHand`) seria a evolução natural se a regra de negócio exigir garantir o estoque no momento da criação.
+O trade-off é que um pedido `Placed` pode não ser confirmado se o estoque se esgotar no intervalo. Esse caso retorna 409 com uma mensagem explícita. Se o negócio exigir garantia de estoque desde a criação, a evolução natural é separar estoque reservado de estoque físico (`Reserved` × `OnHand`).
 
-## 4. Idempotência e concorrência
+## Idempotência e concorrência
 
-- **Idempotência por estado**: confirmar um pedido `Confirmed` ou cancelar um `Canceled` retorna `200` com o mesmo pedido, sem efeitos colaterais. Isso cobre retries de cliente e de rede sem precisar de uma tabela de *idempotency keys*.
-- **Lock pessimista** (`SELECT … FOR UPDATE`) em confirm/cancel, dentro de uma transação:
-  1. trava a linha do pedido, o que serializa chamadas concorrentes ao *mesmo* pedido: a segunda espera e então vê `Confirmed`, sem baixar estoque duas vezes;
-  2. trava as linhas dos produtos **em ordem de id**, o que serializa pedidos concorrentes do *mesmo* produto sem deadlock, impedindo overselling.
-- Há também um `CHECK (available_quantity >= 0)` no banco como última linha de defesa.
-- Os dois cenários são cobertos por testes de integração com chamadas paralelas (`Concurrent_confirmations_*`).
-- *Alternativa considerada:* concorrência otimista (`xmin`) com retry. Ela é mais escalável sob baixa contenção, mas exige lógica de retry e devolve conflitos ao cliente sob alta contenção, que é exatamente o caso de produtos populares. Para baixa de estoque, o lock curto por linha é mais simples e previsível.
-- *Não implementado:* `Idempotency-Key` em `POST /orders`. Hoje, um retry de criação gera um novo pedido. Seria o próximo passo (tabela com chave + hash do payload + resposta).
+**Idempotência por estado.** Confirmar um pedido já confirmado, ou cancelar um já cancelado, retorna 200 com o mesmo pedido e sem efeitos colaterais. Isso cobre retentativas de cliente e de rede sem exigir uma tabela de *idempotency keys*.
 
-## 5. Persistência (EF Core + PostgreSQL)
+**Concorrência.** Os dois cenários críticos são confirmações simultâneas do mesmo pedido, que poderiam baixar o estoque duas vezes, e pedidos diferentes disputando as últimas unidades de um produto, o que poderia gerar overselling. Confirmação e cancelamento executam em uma transação com lock pessimista (`SELECT ... FOR UPDATE`):
 
-- **Migrations** versionadas em `Infrastructure/Persistence/Migrations`, aplicadas automaticamente na inicialização (`Database:ApplyMigrationsOnStartup`), com retry enquanto o banco sobe. Em produção com várias réplicas, eu moveria isso para um passo de deploy (bundle de migrations ou job), evitando corrida entre instâncias.
-- Tabelas/colunas em `snake_case`; `status` gravado como texto (legível em consultas e estável a reordenação do enum); dinheiro em `numeric(18,2)`.
-- **Índices** pensados para a listagem, que sempre ordena por `created_at desc`:
-  - `(customer_id, created_at desc)`: listagem por cliente, o caso mais comum;
-  - `(status, created_at desc)`: filtro por status;
-  - `(created_at desc)`: listagem geral e filtro por período.
-- **Leituras sem tracking**. A listagem projeta só as colunas do resumo, com `ItemCount` via subquery, sem carregar os itens. O detalhe carrega pedido + itens em uma única consulta.
-- **Paginação por offset** (`page`/`pageSize`, máx. 100), como pedido no enunciado. Para volumes muito grandes, paginação por *keyset* (`created_at, id`) evitaria o custo de `OFFSET` alto; a ordenação estável `created_at desc, id desc` já deixa isso preparado.
-- `DateTimeOffset` sempre em UTC (`timestamptz`); os filtros `from`/`to` são normalizados para UTC.
+1. Lock na linha do pedido. Chamadas concorrentes ao mesmo pedido são serializadas, e a segunda encontra o pedido já `Confirmed`.
+2. Lock nas linhas dos produtos, sempre em ordem de ID. Pedidos que disputam os mesmos produtos são serializados sem risco de deadlock, o que impede overselling.
 
-## 6. Segurança
+Como última linha de defesa, o banco tem a constraint `CHECK (available_quantity >= 0)`. Os dois cenários são cobertos por testes de integração com chamadas paralelas (`Concurrent_confirmations_*`).
 
-- **JWT (HS256)** emitido por `POST /auth/token`, validando emissor, audiência, assinatura, algoritmo e expiração (60 min, *clock skew* de 30 s).
-- **Autorização**:
-  - *Fallback policy*: todo endpoint exige autenticação, salvo os marcados como anônimos (`/auth/token`, `/health`, docs).
-  - **Papéis**: `Admin` acessa tudo; `Customer` acessa apenas pedidos do seu `customer_id` (claim no token).
-  - **Autorização por recurso** no caso de uso (`OrderAccessPolicy`): pedido de outro cliente responde **404** (não 403), para não revelar a existência de IDs. Criar ou listar em nome de outro cliente responde 403.
-- **Usuários de demonstração** vêm de configuração, e a comparação de senha é em tempo constante, inclusive para usuário inexistente. Em produção isso seria substituído por um *identity provider* (Keycloak, Entra ID, Auth0…), e a API apenas validaria tokens.
-- Segredos (chave JWT, senha do banco) entram por variável de ambiente. Os valores do `docker-compose.yml` e do `appsettings.Development.json` são **apenas para demonstração**.
-- O container roda com usuário **não-root** (`$APP_UID` da imagem oficial).
+**Alternativa considerada:** concorrência otimista com a coluna `xmin` do Postgres e retry. Ela escala melhor sob baixa contenção, mas produtos populares são justamente o cenário de alta contenção, em que o cliente receberia conflitos com frequência. Para baixa de estoque, um lock curto por linha é mais simples e previsível.
 
-## 7. Erros e observabilidade
+**Fora do escopo:** idempotência em `POST /orders`. Hoje, uma retentativa de criação gera um novo pedido. O próximo passo seria aceitar um cabeçalho `Idempotency-Key` e persistir a chave com o hash do payload e a resposta.
 
-- Todas as falhas viram **Problem Details (RFC 9457)** por um `IExceptionHandler` central. Exceções inesperadas viram `500` sem vazar detalhes.
-- `/health` verifica a conexão com o banco (útil para orquestradores).
-- Logging com `LoggerMessage` gerado em compilação.
+## Catálogo de produtos (`GET /products`)
 
-## 8. Testes
+O enunciado não prevê endpoints de produto. Durante os testes manuais, porém, ficou claro que o consumidor da API não tinha como descobrir os IDs válidos nem acompanhar o estoque. Por isso incluí uma listagem somente leitura, paginada como `/orders`, que segue o mesmo caminho de leitura (`IProductQueries`, sem *change tracking*, projeção direta para DTO).
 
-- **Unitários** (rápidos, sem I/O): invariantes do agregado, transições de status, idempotência, atomicidade da baixa de estoque, validação e regras de acesso. Os casos de uso usam *fakes* em memória escritos à mão, em vez de mocks, para testar comportamento e não chamadas.
-- **Integração**: `WebApplicationFactory` + **Testcontainers** com PostgreSQL real, porque os pontos críticos (migrations, `FOR UPDATE`, índices, conversões) não se comportam igual em banco em memória. Cada teste cria seus próprios produtos e clientes, então os testes são independentes entre si e não dependem do seed.
+Avaliei também endpoints de cadastro de produto e de cliente e optei por não implementá-los:
 
-## 9. Qualidade
+- **Cadastro de produto** traria decisões fora do escopo: quem pode cadastrar e como alterações de preço e estoque interagem com pedidos em aberto. O seed já cobre os cenários relevantes, como estoque baixo e moeda diferente.
+- **Cadastro de cliente** não pertence a este serviço. O `customerId` é uma referência a um cliente gerenciado externamente, por outro serviço ou pelo identity provider, e por isso não é validado aqui.
 
-- `TreatWarningsAsErrors` + analisadores .NET (`latest-recommended`), *nullable* habilitado.
-- **Central Package Management** (`Directory.Packages.props`), com *transitive pinning* para corrigir uma vulnerabilidade conhecida em dependência transitiva.
+## Persistência (EF Core + PostgreSQL)
 
-## 10. Melhorias futuras
+- **Migrations** versionadas em `Infrastructure/Persistence/Migrations` e aplicadas na inicialização (`Database:ApplyMigrationsOnStartup`), com retry enquanto o banco não estiver disponível. Para a avaliação, isso garante que `docker compose up` seja suficiente. Em produção com múltiplas réplicas, a aplicação das migrations passaria para uma etapa do deploy (migration bundle ou job), evitando concorrência entre instâncias.
+- **Analisadores fora das migrations.** O projeto usa `TreatWarningsAsErrors`, e o código gerado pelo EF dispara regras de análise. Um `.editorconfig` na pasta marca esse código como gerado (`generated_code = true`).
+- **Convenções.** Tabelas e colunas em `snake_case`, padrão no Postgres. O status é persistido como texto, legível em consultas e imune a reordenações do enum. Valores monetários em `numeric(18,2)`.
+- **Índices** alinhados à listagem, que sempre ordena por `created_at desc`: `(customer_id, created_at desc)` para o filtro mais comum, `(status, created_at desc)` e `(created_at desc)` para listagem geral e por período.
+- **Leituras sem *change tracking*.** A listagem projeta apenas as colunas do resumo, com a quantidade de itens calculada por subquery, sem carregar os itens. O detalhe carrega pedido e itens em uma única consulta.
+- **Paginação por offset** (`page`/`pageSize`, máximo de 100), como pede o enunciado. Em volumes grandes, `OFFSET` alto se torna custoso, e a alternativa seria paginação por keyset (`created_at, id`). A ordenação já é estável nesses campos, o que facilita essa evolução.
+- **Datas em UTC** (`timestamptz`). Os filtros `from` e `to` são normalizados para UTC antes da consulta.
 
-- `Idempotency-Key` para `POST /orders`.
-- Paginação por keyset.
-- Outbox + eventos de domínio (`OrderConfirmed`, `OrderCanceled`) para integração com outros serviços.
-- Rate limiting em `/auth/token`.
-- OpenTelemetry (traces/métricas) e logs estruturados em JSON.
-- Pipeline de CI (build, testes, análise de vulnerabilidades, imagem).
+## Segurança
+
+- **JWT (HS256)** emitido por `POST /auth/token`, com validação de emissor, audiência, assinatura, algoritmo e expiração (60 minutos, com tolerância de 30 segundos de diferença de relógio).
+- **Autenticação obrigatória por padrão**, via *fallback policy*: um novo endpoint já nasce protegido. Apenas login, health check e documentação são anônimos.
+- **Autorização por papel e por recurso.** `Admin` acessa todos os pedidos e `Customer` apenas os do próprio `customerId`, informado no token. A verificação ocorre no caso de uso (`OrderAccessPolicy`), não apenas no endpoint. O acesso a um pedido de outro cliente retorna 404, e não 403, para não revelar a existência do ID.
+- **Usuário de demonstração.** Há um único usuário (`backoffice` / `senha123`), para simplificar a avaliação. A comparação de senha tem tempo constante, inclusive para usuários inexistentes, evitando a enumeração de usuários por tempo de resposta. Em produção, a autenticação seria delegada a um identity provider (Keycloak, Entra ID, Auth0…), e a API apenas validaria os tokens.
+- **Segredos por variável de ambiente.** A chave do JWT e a senha do banco são configuráveis por ambiente. Os valores do `docker-compose.yml` e do `appsettings.Development.json` são exclusivamente para demonstração, e as credenciais do banco no compose podem ser substituídas por um `.env`. O `appsettings.json` base não contém connection string: sem configuração explícita, a API falha na inicialização em vez de tentar uma credencial padrão.
+- **Container sem root**, com o usuário não privilegiado (`$APP_UID`) da imagem oficial do .NET.
+
+## Erros, documentação e observabilidade
+
+- **Problem Details (RFC 9457)** para todas as falhas, por meio de um `IExceptionHandler` central. Exceções não tratadas resultam em 500 sem expor detalhes internos.
+- **`/health`** verifica a conexão com o banco, para uso por orquestradores e pelo próprio Docker.
+- **Logging** com `LoggerMessage` gerado em tempo de compilação, sem alocações desnecessárias.
+- **Scalar e Swagger UI.** A partir do .NET 9, o documento OpenAPI é gerado pelo pacote oficial `Microsoft.AspNetCore.OpenApi`, que não inclui interface visual. Adicionei duas interfaces sobre o mesmo documento: o Scalar, a combinação mais adotada com o pacote oficial, e o Swagger UI, por ser a interface mais conhecida. Como ambas consomem o mesmo `/openapi/v1.json`, não há divergência entre elas.
+
+## Testes
+
+- **Unitários**, sem I/O: invariantes do agregado, transições de status, idempotência, atomicidade da baixa de estoque, validação e regras de acesso. Os casos de uso são testados com fakes em memória em vez de mocks, para verificar o comportamento (por exemplo, se o estoque foi baixado) e não a sequência de chamadas. Isso torna os testes menos sensíveis a refatorações internas.
+- **Integração**, com `WebApplicationFactory` e um Postgres real via Testcontainers. Os pontos críticos (lock `FOR UPDATE`, migrations, índices e conversões de tipo) não se comportam da mesma forma em um provider em memória. Cada teste cria seus próprios produtos e clientes, de modo que os testes são independentes entre si e do seed.
+
+## Qualidade de código
+
+- `TreatWarningsAsErrors`, analisadores do .NET em `latest-recommended` e *nullable reference types* habilitado.
+- **Central Package Management** (`Directory.Packages.props`), com *transitive pinning* para corrigir uma vulnerabilidade conhecida em uma dependência transitiva.

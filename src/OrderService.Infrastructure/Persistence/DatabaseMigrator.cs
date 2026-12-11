@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -19,6 +21,9 @@ public static partial class DatabaseMigrator
         {
             try
             {
+                // On an empty database EF queries the history table before creating it and logs
+                // that failure as an error. Creating it first keeps the first startup log clean.
+                await db.GetService<IHistoryRepository>().CreateIfNotExistsAsync(cancellationToken);
                 await db.Database.MigrateAsync(cancellationToken);
                 LogMigrated(logger);
                 return;
